@@ -218,3 +218,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Extra local/macOS/secret safety
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
