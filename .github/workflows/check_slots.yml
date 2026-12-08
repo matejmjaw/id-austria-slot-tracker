@@ -2,20 +2,36 @@ name: ID Austria Slot Tracker
 
 on:
   schedule:
-    # Runs automatically every 10 minutes
-    - cron: '*/10 * * * *'
-  workflow_dispatch: # Allows manual testing from GitHub UI
+    # GitHub throttles/drops short-interval crons heavily (a */10 schedule
+    # realistically landed 2-3 times per day). Hourly is honoured far more
+    # reliably, and :07 avoids the top of the hour, which GitHub documents as
+    # the most congested slot.
+    - cron: '7 * * * *'
+  workflow_dispatch:
+    inputs:
+      test_email:
+        description: 'Send a test email instead of waiting for a slot'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: id-austria-slot-tracker
+  cancel-in-progress: false
 
 jobs:
   check-slots:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Check out repository code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python environment
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -30,9 +46,6 @@ jobs:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
           NOTIFICATION_TO: ${{ secrets.NOTIFICATION_TO }}
-          USER_LASTNAME: ${{ secrets.USER_LASTNAME }}
-          USER_FIRSTNAME: ${{ secrets.USER_FIRSTNAME }}
-          USER_DOB: ${{ secrets.USER_DOB }}
-          USER_EMAIL: ${{ secrets.USER_EMAIL }}
-        run: |
-          python tracker.py
+          MAX_DAYS_AHEAD: '30'
+          SEND_TEST_EMAIL: ${{ inputs.test_email }}
+        run: python tracker.py

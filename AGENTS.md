@@ -8,19 +8,22 @@
 - Work only inside the current project folder.
 
 ## Project Overview
-- **Purpose**: Automated Python 3.11 monitor ([tracker.py](tracker.py)) that polls the Austrian BMI appointment portal for open ID Austria registration slots across Vienna police stations (`bundesland: "9"`).
-- **Behavior**: Fetches hidden form inputs and station options (`select` with `"stelle"` in `id`), submits a POST per station, parses `table.table-striped` rows (`timeslotssub` / `chooseTimeslot#`) for `DD.MM.YYYY` dates within `MAX_DAYS_AHEAD` (default `30` days), and sends an alert email via Gmail SMTP (`smtp.gmail.com:465`) when slots are found.
-- **Automation**: Runs every 10 minutes (and on manual `workflow_dispatch`) via GitHub Actions in `.github/workflows/check_slots.yml`.
-- **Dependencies** (`requirements.txt`): `requests==2.31.0`, `beautifulsoup4==4.12.3`.
+- **Purpose**: Automated Python 3.11 monitor ([tracker.py](tracker.py)) that polls the Austrian BMI appointment portal for open ID Austria registration slots across Vienna police stations (`bundesland: 9`, topic `ID Austria - Registrierung` = `tagId 6`).
+- **Behavior**: The portal is a JavaScript SPA (no server-rendered form). `tracker.py` replays the browser bootstrap — `GET Terminvereinbarung?locale=de` for the hidden `applID`, `POST` it back, then keeps the `FNS-CSRF` cookie and sends it as the `FNS-CSRFVALUE` header on every call. It then queries `api/schlagworte/9`, `api/stellen/9/{tagId}` and `POST api/termine` (body: `bundesland`, `stelle`, `tagId`, `anzahl`, `pagination`), filters ISO-8601 `termin` timestamps to the next `MAX_DAYS_AHEAD` days (default `30`), and sends one consolidated alert email via Gmail SMTP (`smtp.gmail.com:465`).
+- **Automation**: Runs hourly (`7 * * * *`) and on manual `workflow_dispatch` (with an optional `test_email` input) via GitHub Actions in `.github/workflows/check_slots.yml`.
+- **Dependencies** (`requirements.txt`): `requests==2.34.2` (no HTML parser needed — responses are JSON).
 - **Environment variables** (names only; configured as GitHub Actions secrets in CI):
   - Required for sending alerts: `EMAIL_USER`, `EMAIL_PASS`
-  - Optional: `NOTIFICATION_TO` (defaults to `EMAIL_USER`), `TARGET_URL`, `USER_LASTNAME`, `USER_FIRSTNAME`, `USER_DOB`, `USER_EMAIL`, `MAX_DAYS_AHEAD`
+  - Optional: `NOTIFICATION_TO` (falls back to `EMAIL_USER`), `MAX_DAYS_AHEAD`, `BASE_URL`, `REQUEST_TIMEOUT`, `SEND_TEST_EMAIL`
+- **Exit codes**: `0` when the scan completes (slots or no slots), `1` on any technical failure so a broken scraper turns the workflow red.
 
 ## Run / Test / Lint Commands
 - **Install dependencies** (Python 3.11):
   `python -m pip install --upgrade pip && pip install -r requirements.txt`
 - **Run tracker** (hits live BMI portal and Gmail SMTP when slots are found):
   `python tracker.py`
+- **Send a self-test email** (portal + SMTP round trip, no waiting for a slot):
+  `SEND_TEST_EMAIL=1 python tracker.py`
 - **Offline syntax check**:
   `python -m py_compile tracker.py`
 - **Test**: No automated test suite is configured in this repository.
@@ -28,6 +31,7 @@
 
 ## Repo-Specific Guardrails
 - **Do not run `tracker.py` against live endpoints** during routine development or verification unless explicitly instructed—it makes live HTTP requests to `citizen.bmi.gv.at` and sends real emails via `smtp.gmail.com`.
-- **Preserve scraping & form contracts**: `tracker.py` depends on specific BMI portal form fields (`bundesland`, `schlagwort`, `stelle`, `anzahl`, `familienname`, `vorname`, `geburtsdatum`, `email`), hidden inputs, and HTML selectors (`stelle`, `table-striped`, `timeslotssub`, `chooseTimeslot#`). Do not alter them without verifying against actual portal markup.
-- **Keep CI workflow aligned**: `.github/workflows/check_slots.yml` expects Python 3.11, `requirements.txt`, and `python tracker.py` with the documented secret names.
-- **No real PII or secrets in code**: Keep `USER_*` defaults as dummy placeholders and never commit real personal details or credentials.
+- **Preserve the API contract**: `tracker.py` depends on the portal's two-step `applID` bootstrap, the `FNS-CSRF` cookie ↔ `FNS-CSRFVALUE` header handshake, the endpoints `api/init`, `api/schlagworte/9`, `api/stellen/9/{tagId}`, `api/termine`, and the JSON shapes (`{"stellen": [...]}` with `id`/`name`, `[{"termin": "<ISO-8601>"}]`). The portal has already been migrated from HTML scraping to this SPA/JSON API once, silently breaking the old selectors (`table-striped`, `timeslotssub`, `chooseTimeslot#`) — verify against the live portal before changing any of this.
+- **Keep the scan observable**: log per-station outcomes and the earliest available slot. The workflow previously stayed green for weeks while discovering zero stations, so a silent no-op is the failure mode to watch for.
+- **Keep CI workflow aligned**: `.github/workflows/check_slots.yml` expects Python 3.11, `requirements.txt`, and `python tracker.py` with the documented secret names (`EMAIL_USER`, `EMAIL_PASS`, `NOTIFICATION_TO`).
+- **No real PII or secrets in code**: availability lookups need no personal data, so do not reintroduce form-payload identity fields or commit real personal details or credentials.
