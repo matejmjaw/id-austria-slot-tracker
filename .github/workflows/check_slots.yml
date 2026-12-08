@@ -58,8 +58,8 @@ jobs:
           # Only alert for slots this close, so the mail actually saves waiting time.
           MAX_DAYS_AHEAD: '30'
           # Districts to watch, as numbers (20) or postcodes (1200).
-          # Empty = all 14 Vienna stations. Set your 5 to cut portal load.
-          DISTRICTS: ''
+          # Landstraße, Josefstadt, Döbling, Brigittenau, Floridsdorf.
+          DISTRICTS: '1030,1080,1190,1200,1210'
           POLL_INTERVAL_SECONDS: '300'
           POLL_DURATION_SECONDS: '3300'
           SEND_TEST_EMAIL: ${{ inputs.test_email }}
