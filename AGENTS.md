@@ -10,20 +10,23 @@
 ## Project Overview
 - **Purpose**: Automated Python 3.11 monitor ([tracker.py](tracker.py)) that polls the Austrian BMI appointment portal for open ID Austria registration slots across Vienna police stations (`bundesland: 9`, topic `ID Austria - Registrierung` = `tagId 6`).
 - **Behavior**: The portal is a JavaScript SPA (no server-rendered form). `tracker.py` replays the browser bootstrap — `GET Terminvereinbarung?locale=de` for the hidden `applID`, `POST` it back, then keeps the `FNS-CSRF` cookie and sends it as the `FNS-CSRFVALUE` header on every call. It then queries `api/schlagworte/9`, `api/stellen/9/{tagId}` and `POST api/termine` (body: `bundesland`, `stelle`, `tagId`, `anzahl`, `pagination`), filters ISO-8601 `termin` timestamps to the next `MAX_DAYS_AHEAD` days (default `30`), and sends one consolidated alert email via Gmail SMTP (`smtp.gmail.com:465`).
-- **Automation**: Runs hourly (`7 * * * *`) and on manual `workflow_dispatch` (with an optional `test_email` input) via GitHub Actions in `.github/workflows/check_slots.yml`.
-- **Dependencies** (`requirements.txt`): `requests==2.34.2` (no HTML parser needed — responses are JSON).
+- **Automation**: Hourly trigger (`7 * * * *`) plus an in-run polling loop (every 5 minutes for ~55 minutes) and manual `workflow_dispatch` (with an optional `test_email` input) via GitHub Actions in `.github/workflows/check_slots.yml`. The loop exists because GitHub throttles cron triggers; the trigger only needs to fire once for a full hour of coverage.
+- **Dependencies** (`requirements.txt`): `requests==2.34.2` (no HTML parser needed — responses are JSON; the polling loop and dedupe use only the standard library).
 - **Environment variables** (names only; configured as GitHub Actions secrets in CI):
   - Required for sending alerts: `EMAIL_USER`, `EMAIL_PASS`
-  - Optional: `NOTIFICATION_TO` (falls back to `EMAIL_USER`), `MAX_DAYS_AHEAD`, `BASE_URL`, `REQUEST_TIMEOUT`, `SEND_TEST_EMAIL`
-- **Exit codes**: `0` when the scan completes (slots or no slots), `1` on any technical failure so a broken scraper turns the workflow red.
+  - Optional: `NOTIFICATION_TO` (falls back to `EMAIL_USER`), `MAX_DAYS_AHEAD`, `DISTRICTS`, `POLL_INTERVAL_SECONDS`, `POLL_DURATION_SECONDS`, `BASE_URL`, `REQUEST_TIMEOUT`, `STATE_FILE`, `SEND_TEST_EMAIL`
+- **District filter**: `DISTRICTS` accepts district numbers (`20,19`) or Vienna postcodes (`1200,1190`) and is validated against `DISTRICT_STATIONS`, which maps the 14 supported districts to their station name. Districts 2, 4, 6, 7, 9, 13, 14, 17 and 18 have no station for this topic.
+- **Alert dedupe**: `STATE_FILE` (default `.cache/seen_slots.json`) holds `station|ISO-timestamp` keys so a persistent slot is mailed once. In CI the file is restored/saved via `actions/cache`, not committed.
+- **Exit codes**: `0` when every scan completes (slots or no slots), `1` on any technical failure so a broken scraper turns the workflow red.
 
 ## Run / Test / Lint Commands
 - **Install dependencies** (Python 3.11):
   `python -m pip install --upgrade pip && pip install -r requirements.txt`
 - **Run tracker** (hits live BMI portal and Gmail SMTP when slots are found):
-  `python tracker.py`
+  `python tracker.py` (one scan) or `python tracker.py --loop` (poll until `POLL_DURATION_SECONDS` is up)
 - **Send a self-test email** (portal + SMTP round trip, no waiting for a slot):
   `SEND_TEST_EMAIL=1 python tracker.py`
+- **Hitting the portal repeatedly during development is discouraged**: pass `DISTRICTS=20,19` to keep a scan to 2 stations instead of 14, and prefer a single run over `--loop`.
 - **Offline syntax check**:
   `python -m py_compile tracker.py`
 - **Test**: No automated test suite is configured in this repository.

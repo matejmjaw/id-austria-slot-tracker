@@ -219,6 +219,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Tracker runtime state (restored from the Actions cache in CI)
+.cache/
+
 # Extra local/macOS/secret safety
 .env.*
 !.env.example

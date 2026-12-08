@@ -5,7 +5,7 @@ on:
     # GitHub throttles/drops short-interval crons heavily (a */10 schedule
     # realistically landed 2-3 times per day). Hourly is honoured far more
     # reliably, and :07 avoids the top of the hour, which GitHub documents as
-    # the most congested slot.
+    # the most congested slot. The real cadence comes from the in-run loop below.
     - cron: '7 * * * *'
   workflow_dispatch:
     inputs:
@@ -24,7 +24,8 @@ concurrency:
 jobs:
   check-slots:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # POLL_DURATION_SECONDS (3300) plus a scan and a margin.
+    timeout-minutes: 65
 
     steps:
       - name: Check out repository code
@@ -41,11 +42,32 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Restore alert state
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache
+          key: seen-slots-${{ github.run_id }}
+          restore-keys: |
+            seen-slots-
+
       - name: Run Tracker Script
         env:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
           NOTIFICATION_TO: ${{ secrets.NOTIFICATION_TO }}
+          # Only alert for slots this close, so the mail actually saves waiting time.
           MAX_DAYS_AHEAD: '30'
+          # Districts to watch, as numbers (20) or postcodes (1200).
+          # Empty = all 14 Vienna stations. Set your 5 to cut portal load.
+          DISTRICTS: ''
+          POLL_INTERVAL_SECONDS: '300'
+          POLL_DURATION_SECONDS: '3300'
           SEND_TEST_EMAIL: ${{ inputs.test_email }}
-        run: python tracker.py
+        run: python tracker.py --loop
+
+      - name: Save alert state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache
+          key: seen-slots-${{ github.run_id }}

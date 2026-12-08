@@ -15,13 +15,19 @@ talks to the JSON API the page itself uses:
 Every API call needs the header ``FNS-CSRFVALUE`` set to the ``FNS-CSRF``
 cookie value, otherwise the server answers 403.
 
-Exit codes: 0 when the scan completed (slots found or not), 1 on any technical
+Usage:
+    python tracker.py            # one scan, then exit
+    python tracker.py --loop     # keep scanning until POLL_DURATION_SECONDS is up
+    DISTRICTS=20,19,11 python tracker.py
+
+Exit codes: 0 when every scan completed (slots found or not), 1 on any technical
 failure, so that a broken scraper turns the GitHub Actions run red instead of
 looking green forever.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -49,6 +55,12 @@ TOPIC = "ID Austria - Registrierung"
 MAX_DAYS_AHEAD = int(os.environ.get("MAX_DAYS_AHEAD") or "30")
 REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT") or "25")
 
+# Polling loop (only active with --loop, i.e. in CI).
+POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS") or "300")
+POLL_DURATION_SECONDS = int(os.environ.get("POLL_DURATION_SECONDS") or "3300")
+
+STATE_FILE = os.environ.get("STATE_FILE") or ".cache/seen_slots.json"
+
 EMAIL_USER = os.environ.get("EMAIL_USER")
 EMAIL_PASS = os.environ.get("EMAIL_PASS")
 # `or` instead of a get() default on purpose: GitHub Actions defines the
@@ -62,6 +74,25 @@ SEND_TEST_EMAIL = (os.environ.get("SEND_TEST_EMAIL") or "").strip().lower() in {
 
 TIMEZONE = ZoneInfo("Europe/Vienna")
 STATION_PREFIX = "Landespolizeidirektion Wien Polizeikommissariat "
+
+# District (Bezirk) -> police station that offers this topic. Only these Vienna
+# districts have a dedicated station; the portal does not list the others.
+DISTRICT_STATIONS: dict[int, str] = {
+    1: "Innere Stadt",
+    3: "Landstraße",
+    5: "Margareten",
+    8: "Josefstadt",
+    10: "Favoriten",
+    11: "Simmering",
+    12: "Meidling",
+    15: "Fünfhaus",
+    16: "Ottakring",
+    19: "Döbling",
+    20: "Brigittenau",
+    21: "Floridsdorf",
+    22: "Donaustadt",
+    23: "Liesing",
+}
 
 
 class TrackerError(RuntimeError):
@@ -77,6 +108,46 @@ def short_station_name(name: str) -> str:
     if name.startswith(STATION_PREFIX):
         name = name[len(STATION_PREFIX) :]
     return name.split(" - ")[0].strip() or name
+
+
+def parse_districts(raw: str) -> set[int]:
+    """Parse DISTRICTS, accepting district numbers (1-23) or Vienna postcodes.
+
+    ``"20,19"`` and ``"1200,1190"`` are equivalent. Returns an empty set when
+    unset, which means "scan every station".
+    """
+    if not raw.strip():
+        return set()
+
+    supported = ", ".join(str(district) for district in sorted(DISTRICT_STATIONS))
+    selected: set[int] = set()
+
+    for token in re.split(r"[,\s;]+", raw.strip()):
+        if not token:
+            continue
+        if not token.isdigit():
+            raise TrackerError(f"DISTRICTS: {token!r} is not a number")
+
+        value = int(token)
+        if 1 <= value <= 23:
+            district = value
+        elif 1000 <= value <= 1230 and value % 10 == 0:
+            # Vienna postcodes are 10<district>0, e.g. 1200 -> district 20.
+            district = value // 10 - 100
+        else:
+            raise TrackerError(
+                f"DISTRICTS: {value} is neither a district (1-23) "
+                "nor a Vienna postcode (1010-1230)"
+            )
+
+        if district not in DISTRICT_STATIONS:
+            raise TrackerError(
+                f"DISTRICTS: district {district} has no station for this topic. "
+                f"Supported: {supported}"
+            )
+        selected.add(district)
+
+    return selected
 
 
 def open_session() -> tuple[requests.Session, str]:
@@ -187,6 +258,25 @@ def find_stations(session: requests.Session, appl_id: str, topic_id: int) -> lis
     ]
 
 
+def select_stations(stations: list[dict], districts: set[int]) -> list[dict]:
+    if not districts:
+        return stations
+
+    wanted = {DISTRICT_STATIONS[district] for district in districts}
+    available = {station["name"] for station in stations}
+    selected = [station for station in stations if station["name"] in wanted]
+
+    missing = sorted(wanted - available)
+    if missing:
+        log(f"[!] Portal does not list a station for: {', '.join(missing)}")
+    if not selected:
+        raise TrackerError(
+            "None of the requested districts are offered by the portal "
+            f"(requested: {', '.join(sorted(wanted))})"
+        )
+    return selected
+
+
 def fetch_slots(
     session: requests.Session, appl_id: str, station_id: int, topic_id: int
 ) -> list[datetime]:
@@ -223,13 +313,20 @@ def fetch_slots(
     return slots
 
 
-def scan() -> dict:
+def scan(districts: set[int]) -> dict:
     session, appl_id = open_session()
     topic_id = find_topic_id(session, appl_id)
-    stations = find_stations(session, appl_id, topic_id)
+    stations = select_stations(
+        find_stations(session, appl_id, topic_id), districts
+    )
 
+    if districts:
+        log(
+            "[*] Districts: "
+            + ", ".join(f"{d}. ({DISTRICT_STATIONS[d]})" for d in sorted(districts))
+        )
     log(f'[*] Topic "{TOPIC}" -> tagId {topic_id}')
-    log(f"[*] Scanning {len(stations)} Vienna police stations.")
+    log(f"[*] Scanning {len(stations)} Vienna police station(s).")
 
     now = datetime.now(TIMEZONE)
     cutoff = now + timedelta(days=MAX_DAYS_AHEAD)
@@ -267,9 +364,50 @@ def scan() -> dict:
 
     overall = min(earliest.values()) if earliest else None
     if overall:
-        log(f"[*] Earliest slot anywhere in Vienna: {overall:%Y-%m-%d %H:%M}")
+        log(f"[*] Earliest slot in scope: {overall:%Y-%m-%d %H:%M}")
 
-    return {"matches": matches, "earliest": earliest, "now": now, "cutoff": cutoff}
+    return {
+        "matches": matches,
+        "earliest": earliest,
+        "now": now,
+        "cutoff": cutoff,
+        "stations": len(stations),
+    }
+
+
+def slot_key(station: str, slot: datetime) -> str:
+    return f"{station}|{slot.isoformat()}"
+
+
+def load_seen() -> set[str]:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as exc:
+        log(f"[!] Ignoring unreadable state file {STATE_FILE}: {exc}")
+        return set()
+
+    seen = data.get("seen") if isinstance(data, dict) else None
+    return set(seen) if isinstance(seen, list) else set()
+
+
+def save_seen(keys: set[str]) -> None:
+    directory = os.path.dirname(STATE_FILE)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = f"{STATE_FILE}.tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(
+            {
+                "updated": datetime.now(TIMEZONE).isoformat(timespec="seconds"),
+                "seen": sorted(keys),
+            },
+            handle,
+            indent=2,
+        )
+    os.replace(tmp, STATE_FILE)
 
 
 def send_email(subject: str, body: str) -> None:
@@ -284,26 +422,23 @@ def send_email(subject: str, body: str) -> None:
     message["Subject"] = subject
     message.attach(MIMEText(body, "plain", "utf-8"))
 
-    with smtplib.SMTP_SSL(
-        "smtp.gmail.com", 465, timeout=REQUEST_TIMEOUT
-    ) as server:
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=REQUEST_TIMEOUT) as server:
         server.login(EMAIL_USER, EMAIL_PASS)
         server.send_message(message)
 
 
-def build_alert(result: dict) -> tuple[str, str]:
-    matches: dict[str, list[datetime]] = result["matches"]
+def build_alert(
+    result: dict, matches: dict[str, list[datetime]], repeats: int
+) -> tuple[str, str]:
     total = sum(len(slots) for slots in matches.values())
 
     lines: list[str] = [
-        f"{total} ID Austria appointment(s) inside the next "
+        f"{total} new ID Austria appointment(s) inside the next "
         f"{MAX_DAYS_AHEAD} days are available right now.",
         "",
     ]
-    for station, slots in sorted(
-        matches.items(), key=lambda item: min(item[1])
-    ):
-        lines.append(f"{station}")
+    for station, slots in sorted(matches.items(), key=lambda item: min(item[1])):
+        lines.append(station)
         for slot in slots:
             lines.append(f"  - {slot:%a %d.%m.%Y %H:%M}")
         lines.append("")
@@ -314,11 +449,16 @@ def build_alert(result: dict) -> tuple[str, str]:
     if overall:
         lines.append("")
         lines.append(
-            f"For reference, the earliest slot anywhere in Vienna is currently "
+            "Earliest slot in scope right now: "
             f"{overall:%d.%m.%Y %H:%M}."
         )
+    if repeats:
+        lines.append(
+            f"({repeats} further slot(s) were already reported earlier and are "
+            "still open.)"
+        )
 
-    subject = f"\u26a1 ID Austria: {total} slot(s) within {MAX_DAYS_AHEAD} days"
+    subject = f"\u26a1 ID Austria: {total} new slot(s) within {MAX_DAYS_AHEAD} days"
     return subject, "\n".join(lines)
 
 
@@ -329,25 +469,57 @@ def build_test_email(result: dict) -> tuple[str, str]:
         "",
         "If you can read this, the following all work:",
         "  - the portal bootstrap and JSON API",
-        "  - scanning every Vienna police station",
+        "  - scanning the configured police stations",
         f"  - sending mail via Gmail SMTP to {NOTIFICATION_TO}",
         "",
-        f"Edited window: the next {MAX_DAYS_AHEAD} days.",
-        f"Stations returning availability: {len(result['earliest'])}",
+        f"Stations scanned: {result['stations']}",
+        f"Slot window: the next {MAX_DAYS_AHEAD} days",
+        f"Stations with availability: {len(result['earliest'])}",
         (
-            f"Earliest slot anywhere in Vienna: {overall:%d.%m.%Y %H:%M}"
+            f"Earliest slot in scope: {overall:%d.%m.%Y %H:%M}"
             if overall
-            else "Earliest slot anywhere in Vienna: none published"
+            else "Earliest slot in scope: none published"
         ),
     ]
     return "ID Austria Tracker - test notification", "\n".join(lines)
 
 
-def scan_with_retry(max_attempts: int = 2) -> dict:
+def handle_result(result: dict, seen: set[str]) -> set[str]:
+    if SEND_TEST_EMAIL:
+        subject, body = build_test_email(result)
+        send_email(subject, body)
+        log("[+] Test email sent.")
+        return seen
+
+    current = {
+        slot_key(station, slot)
+        for station, slots in result["matches"].items()
+        for slot in slots
+    }
+
+    new = current - seen
+    if not new:
+        if current:
+            log(f"[+] {len(current)} matching slot(s) already alerted; nothing new.")
+        return current
+
+    new_matches = {
+        station: [slot for slot in slots if slot_key(station, slot) in new]
+        for station, slots in result["matches"].items()
+    }
+    new_matches = {k: v for k, v in new_matches.items() if v}
+
+    subject, body = build_alert(result, new_matches, repeats=len(current) - len(new))
+    send_email(subject, body)
+    log(f"[+] Alert sent for {len(new)} new slot(s).")
+    return current
+
+
+def scan_with_retry(districts: set[int], max_attempts: int = 2) -> dict:
     last_error: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         try:
-            return scan()
+            return scan(districts)
         except (TrackerError, requests.RequestException) as exc:
             last_error = exc
             log(f"[!] Attempt {attempt}/{max_attempts} failed: {exc}")
@@ -358,27 +530,76 @@ def scan_with_retry(max_attempts: int = 2) -> dict:
     )
 
 
-def main() -> int:
+def log_load(station_count: int) -> None:
+    per_scan = station_count + 4
+    per_day = per_scan * (86_400 // max(POLL_INTERVAL_SECONDS, 1))
+    log(f"[*] Load: ~{per_scan} requests/scan, up to ~{per_day}/day.")
+    if per_day > 3_000:
+        log(
+            "[!] That is a lot of load for a public portal. Set DISTRICTS to the "
+            "districts you would actually travel to."
+        )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Watch the Vienna BMI portal for short-notice ID Austria slots."
+    )
+    parser.add_argument(
+        "--loop",
+        action="store_true",
+        help=(
+            "keep scanning every POLL_INTERVAL_SECONDS until "
+            "POLL_DURATION_SECONDS is up (used by CI)"
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    # A test email run is always a single pass.
+    loop = args.loop and not SEND_TEST_EMAIL
+
     try:
-        result = scan_with_retry()
-
-        if SEND_TEST_EMAIL:
-            subject, body = build_test_email(result)
-            send_email(subject, body)
-            log("[+] Test email sent.")
-            return 0
-
-        if not result["matches"]:
-            return 0
-
-        subject, body = build_alert(result)
-        send_email(subject, body)
-        log("[+] Alert email sent.")
-        return 0
-
+        districts = parse_districts(os.environ.get("DISTRICTS") or "")
     except TrackerError as exc:
         log(f"[!] {exc}")
         return 1
+
+    seen = load_seen()
+    exit_code = 0
+    deadline = time.monotonic() + POLL_DURATION_SECONDS if loop else None
+    iteration = 0
+
+    while True:
+        iteration += 1
+        try:
+            result = scan_with_retry(districts)
+            if iteration == 1 and loop:
+                log_load(result["stations"])
+            seen = handle_result(result, seen)
+            save_seen(seen)
+        except TrackerError as exc:
+            log(f"[!] {exc}")
+            exit_code = 1
+
+        if deadline is None:
+            break
+
+        remaining = deadline - time.monotonic()
+        if remaining <= POLL_INTERVAL_SECONDS:
+            log("[*] Run window elapsed, finishing.")
+            break
+
+        log(f"[*] Next scan in {POLL_INTERVAL_SECONDS}s ({int(remaining)}s left).")
+        try:
+            time.sleep(POLL_INTERVAL_SECONDS)
+        except KeyboardInterrupt:
+            log("[*] Interrupted, finishing.")
+            break
+
+    return exit_code
 
 
 if __name__ == "__main__":
