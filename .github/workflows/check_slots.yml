@@ -42,13 +42,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
       - name: Restore alert state
         uses: actions/cache/restore@v4
         with:
           path: .cache
-          key: seen-slots-${{ github.run_id }}
+          # Scoped by branch so a run cannot inherit another branch's dedupe
+          # state; caches are immutable, so each run necessarily saves a new key.
+          key: seen-slots-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
-            seen-slots-
+            seen-slots-${{ github.ref_name }}-
 
       - name: Run Tracker Script
         env:
@@ -70,4 +75,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .cache
-          key: seen-slots-${{ github.run_id }}
+          key: seen-slots-${{ github.ref_name }}-${{ github.run_id }}

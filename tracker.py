@@ -99,6 +99,15 @@ class TrackerError(RuntimeError):
     """Raised when the portal no longer behaves the way this script expects."""
 
 
+class PortalSessionError(TrackerError):
+    """The portal rejected our session (401/403), so a new bootstrap is needed.
+
+    This is fatal for the current scan: retrying another station with the same
+    dead cookie would just collect more 403s and report a clean run with zero
+    coverage.
+    """
+
+
 def log(message: str) -> None:
     print(message, flush=True)
 
@@ -214,15 +223,24 @@ def call_api(
             response = session.request(
                 method, url, data=body, timeout=REQUEST_TIMEOUT
             )
+            if response.status_code in (401, 403):
+                # The cookie is dead; retrying with it cannot help.
+                raise PortalSessionError(
+                    f"{method} {path} -> HTTP {response.status_code}: "
+                    f"{response.text[:200]}"
+                )
             if response.status_code != 200:
                 raise TrackerError(
                     f"{method} {path} -> HTTP {response.status_code}: "
                     f"{response.text[:200]}"
                 )
             return response.json()
+        except PortalSessionError:
+            raise
         except (requests.RequestException, ValueError, TrackerError) as exc:
             last_error = exc
             if attempt == 1:
+                log(f"[!] {method} {path} failed ({exc}); retrying once.")
                 time.sleep(2)
 
     raise TrackerError(f"{method} {path} failed: {last_error}") from last_error
@@ -231,7 +249,7 @@ def call_api(
 def find_topic_id(session: requests.Session, appl_id: str) -> int:
     topics = call_api(session, appl_id, "GET", f"api/schlagworte/{BUNDESLAND_WIEN}")
     if not isinstance(topics, list):
-        raise TrackerError(f"Unexpected response for topics: {topics!r:.200}")
+        raise TrackerError(f"Unexpected response for topics: {str(topics)[:200]}")
 
     for topic in topics:
         if (topic.get("tag") or "").strip().lower() == TOPIC.lower():
@@ -310,6 +328,15 @@ def fetch_slots(
         if slot.tzinfo is None:
             slot = slot.replace(tzinfo=TIMEZONE)
         slots.append(slot)
+
+    if any(later < earlier for earlier, later in zip(slots, slots[1:])):
+        # Page 0 is documented nowhere and empirically sorted ascending. If that
+        # ever changes, the 10 entries here are no longer the earliest ones and a
+        # short-notice slot could be missed.
+        log(
+            f"[!] Station {station_id}: slot timestamps are not ascending; "
+            "\"earliest page\" assumption may no longer hold."
+        )
     return slots
 
 
@@ -334,11 +361,18 @@ def scan(districts: set[int]) -> dict:
 
     matches: dict[str, list[datetime]] = {}
     earliest: dict[str, datetime] = {}
+    failed: list[str] = []
 
     for station in stations:
         try:
             slots = fetch_slots(session, appl_id, station["id"], topic_id)
+        except PortalSessionError:
+            # Fatal: every further station would fail the same way, and the scan
+            # would look like a clean "no slots" run. Let scan_with_retry
+            # rebuild the session instead.
+            raise
         except TrackerError as exc:
+            failed.append(station["name"])
             log(f"[!] {station['name']}: {exc}")
             continue
 
@@ -357,6 +391,17 @@ def scan(districts: set[int]) -> dict:
                 f"{earliest[station['name']]:%Y-%m-%d %H:%M}, outside window"
             )
 
+    if failed and len(failed) == len(stations):
+        raise TrackerError(
+            f"All {len(stations)} station(s) failed to return slots "
+            f"({', '.join(failed)}); treating the scan as unsuccessful"
+        )
+    if failed:
+        log(
+            f"[!] {len(failed)} of {len(stations)} station(s) failed "
+            f"({', '.join(failed)}); results are incomplete."
+        )
+
     if matches:
         log(f"[!] {sum(len(v) for v in matches.values())} matching slot(s) found.")
     else:
@@ -369,6 +414,7 @@ def scan(districts: set[int]) -> dict:
     return {
         "matches": matches,
         "earliest": earliest,
+        "failed": failed,
         "now": now,
         "cutoff": cutoff,
         "stations": len(stations),
@@ -534,6 +580,11 @@ def log_load(station_count: int) -> None:
     per_scan = station_count + 4
     per_day = per_scan * (86_400 // max(POLL_INTERVAL_SECONDS, 1))
     log(f"[*] Load: ~{per_scan} requests/scan, up to ~{per_day}/day.")
+    if POLL_INTERVAL_SECONDS > 0:
+        # The loop breaks once the remaining time is under one interval, so the
+        # number of scans is ceil(duration / interval), not that plus one.
+        checks = max(1, -(-POLL_DURATION_SECONDS // POLL_INTERVAL_SECONDS))
+        log(f"[*] Loop: up to {checks} check(s) per run.")
     if per_day > 3_000:
         log(
             "[!] That is a lot of load for a public portal. Set DISTRICTS to the "
@@ -568,7 +619,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     seen = load_seen()
-    exit_code = 0
+    successful = 0
+    failed = 0
     deadline = time.monotonic() + POLL_DURATION_SECONDS if loop else None
     iteration = 0
 
@@ -580,9 +632,10 @@ def main(argv: list[str] | None = None) -> int:
                 log_load(result["stations"])
             seen = handle_result(result, seen)
             save_seen(seen)
+            successful += 1
         except TrackerError as exc:
             log(f"[!] {exc}")
-            exit_code = 1
+            failed += 1
 
         if deadline is None:
             break
@@ -599,7 +652,17 @@ def main(argv: list[str] | None = None) -> int:
             log("[*] Interrupted, finishing.")
             break
 
-    return exit_code
+    if successful == 0:
+        log("[!] No scan completed successfully; failing the run.")
+        return 1
+    if failed:
+        # A single transient blip should not turn an otherwise covered run red,
+        # but it must stay visible in the log.
+        log(
+            f"[!] {failed} of {successful + failed} scan(s) failed; "
+            f"{successful} succeeded, continuing."
+        )
+    return 0
 
 
 if __name__ == "__main__":

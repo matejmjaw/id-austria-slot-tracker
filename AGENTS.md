@@ -29,12 +29,14 @@
 - **Hitting the portal repeatedly during development is discouraged**: pass `DISTRICTS=20,19` to keep a scan to 2 stations instead of 14, and prefer a single run over `--loop`.
 - **Offline syntax check**:
   `python -m py_compile tracker.py`
-- **Test**: No automated test suite is configured in this repository.
+- **Test** (offline, no network or SMTP; stdlib `unittest` only):
+  `python -m unittest discover -s tests -v`
 - **Lint / Format**: No linter or formatter is configured in this repository.
 
 ## Repo-Specific Guardrails
 - **Do not run `tracker.py` against live endpoints** during routine development or verification unless explicitly instructed—it makes live HTTP requests to `citizen.bmi.gv.at` and sends real emails via `smtp.gmail.com`.
-- **Preserve the API contract**: `tracker.py` depends on the portal's two-step `applID` bootstrap, the `FNS-CSRF` cookie ↔ `FNS-CSRFVALUE` header handshake, the endpoints `api/init`, `api/schlagworte/9`, `api/stellen/9/{tagId}`, `api/termine`, and the JSON shapes (`{"stellen": [...]}` with `id`/`name`, `[{"termin": "<ISO-8601>"}]`). The portal has already been migrated from HTML scraping to this SPA/JSON API once, silently breaking the old selectors (`table-striped`, `timeslotssub`, `chooseTimeslot#`) — verify against the live portal before changing any of this.
+- **Preserve the API contract**: `tracker.py` depends on the portal's two-step `applID` bootstrap, the `FNS-CSRF` cookie ↔ `FNS-CSRFVALUE` header handshake, the endpoints `api/schlagworte/9`, `api/stellen/9/{tagId}`, `api/termine`, and the JSON shapes (`{"stellen": [...]}` with `id`/`name`, `[{"termin": "<ISO-8601>"}]`). The portal has already been migrated from HTML scraping to this SPA/JSON API once, silently breaking the old selectors (`table-striped`, `timeslotssub`, `chooseTimeslot#`) — verify against the live portal before changing any of this.
+- **Keep failures loud**: `401`/`403` raise `PortalSessionError` and abort the scan so the session is rebuilt; a scan where every station fails raises instead of logging "no cancellations"; and `main()` exits `1` only when *no* scan succeeded. Preserve this, or the tracker can go green while scanning nothing.
 - **Keep the scan observable**: log per-station outcomes and the earliest available slot. The workflow previously stayed green for weeks while discovering zero stations, so a silent no-op is the failure mode to watch for.
 - **Keep CI workflow aligned**: `.github/workflows/check_slots.yml` expects Python 3.11, `requirements.txt`, and `python tracker.py` with the documented secret names (`EMAIL_USER`, `EMAIL_PASS`, `NOTIFICATION_TO`).
 - **No real PII or secrets in code**: availability lookups need no personal data, so do not reintroduce form-payload identity fields or commit real personal details or credentials.

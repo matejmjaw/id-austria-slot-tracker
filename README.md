@@ -15,7 +15,7 @@ As a non-Austrian resident living in Vienna, securing an ID Austria registration
 - **District filter**: Only the districts you care about are scanned, which keeps the load on a public portal low and the run fast.
 - **Short-notice window**: Only slots between now and `MAX_DAYS_AHEAD` days out are reported, so the alert saves you real waiting time instead of matching the months-out baseline availability.
 - **Deduped alerts**: A small state file (restored through the Actions cache) means you get one email when a slot appears, not one per scan. If a slot disappears and is released again, you are told again.
-- **Resilient cadence**: GitHub throttles `schedule` triggers badly, so each run polls every 5 minutes for ~55 minutes internally. Even a single trigger per day still means 12 checks.
+- **Resilient cadence**: GitHub throttles `schedule` triggers badly, so each run polls every 5 minutes for ~55 minutes internally (11 checks). Even a single trigger per day still means 11 checks.
 - **Loud failures**: If the portal changes, the API errors, or Gmail rejects the mail, the Actions run fails instead of silently doing nothing.
 
 ## Setup Instructions
@@ -92,6 +92,14 @@ DISTRICTS=20,19 python tracker.py --loop   # poll until POLL_DURATION_SECONDS is
 ```
 
 Local runs never touch your machine in the background — `tracker.py` only runs when you invoke it.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The suite is fully offline — no portal requests, no SMTP — and runs in CI before every scan. It covers district/postcode parsing, slot parsing and ordering, the dedupe state machine, session-expiry handling, and the exit-code rules.
 
 ## Scheduling caveat
 
