@@ -14,9 +14,9 @@ As a non-Austrian resident living in Vienna, securing an ID Austria registration
   - `POST api/termine` — the next available appointments per station
 - **District filter**: Only the districts you care about are scanned, which keeps the load on a public portal low and the run fast.
 - **Short-notice window**: Only slots between now and `MAX_DAYS_AHEAD` days out are reported, so the alert saves you real waiting time instead of matching the months-out baseline availability.
-- **Deduped alerts**: A small state file (restored through the Actions cache) means you get one email when a slot appears, not one per scan. If a slot disappears and is released again, you are told again.
+- **Deduped alerts**: A small state file (restored through the Actions cache) means you get one email when a slot appears, not one per scan. If a slot disappears and is released again, you are told again. If a station fails to answer during a scan, its previously reported slots stay in the state file, so a recovery does not re-alert the same appointments.
 - **Resilient cadence**: GitHub throttles `schedule` triggers badly, so each run polls every 5 minutes for ~55 minutes internally (11 checks). Even a single trigger per day still means 11 checks.
-- **Loud failures**: If the portal changes, the API errors, or Gmail rejects the mail, the Actions run fails instead of silently doing nothing.
+- **Loud failures**: If the portal changes, the API errors, or Gmail rejects the mail, the run fails instead of silently doing nothing. A run is only green when its **final** scan covered every requested station; an earlier blip is logged but does not redden an otherwise complete run.
 
 ## Setup Instructions
 
@@ -74,13 +74,20 @@ An unknown district or postcode fails the run with a list of supported values, r
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DISTRICTS` | *(empty — all 14)* | Districts or postcodes to scan |
-| `MAX_DAYS_AHEAD` | `30` | Only alert for slots within this many days |
+| `MAX_DAYS_AHEAD` | `30` | Only alert for slots within this many days. Kept deliberately short: longer windows mostly match the months-out baseline instead of a useful cancellation. |
 | `POLL_INTERVAL_SECONDS` | `300` | Delay between scans inside one run |
 | `POLL_DURATION_SECONDS` | `3300` | How long a single run keeps scanning |
 | `SEND_TEST_EMAIL` | *(unset)* | `1` sends a test mail and exits |
 | `BASE_URL` | BMI portal URL | Override the portal base URL |
 | `REQUEST_TIMEOUT` | `25` | Per-request timeout in seconds |
 | `STATE_FILE` | `.cache/seen_slots.json` | Dedupe state location |
+
+## Exit codes
+
+- `0` — the final scan covered every requested station, whether or not slots were found.
+- `1` — the run ended on an incomplete or failed scan, no scan succeeded at all, or configuration (for example an unknown district) is invalid.
+
+An incomplete scan means at least one requested station did not answer, or a requested district has no station in the portal payload. The tracker refuses to silently scan a smaller set than you asked for.
 
 ## Running locally
 
@@ -99,7 +106,7 @@ Local runs never touch your machine in the background — `tracker.py` only runs
 python -m unittest discover -s tests -v
 ```
 
-The suite is fully offline — no portal requests, no SMTP — and runs in CI before every scan. It covers district/postcode parsing, slot parsing and ordering, the dedupe state machine, session-expiry handling, and the exit-code rules.
+The suite is fully offline — no portal requests, no SMTP — and runs in CI before every scan, plus on every push and pull request via `.github/workflows/tests.yml` (Python 3.11 and 3.12). It covers district/postcode parsing, slot parsing and ordering, payload-shape drift, the dedupe state machine, session-expiry handling, SMTP failures, and the exit-code rules.
 
 ## Scheduling caveat
 

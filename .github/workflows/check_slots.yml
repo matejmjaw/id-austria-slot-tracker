@@ -18,7 +18,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: id-austria-slot-tracker
+  # Scoped by ref so a manual test run on a branch is not queued behind the
+  # 55-minute scheduled run on the default branch.
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -51,7 +53,8 @@ jobs:
           path: .cache
           # Scoped by branch so a run cannot inherit another branch's dedupe
           # state; caches are immutable, so each run necessarily saves a new key.
-          key: seen-slots-${{ github.ref_name }}-${{ github.run_id }}
+          # `run_attempt` keeps a re-run from colliding with the previous attempt.
+          key: seen-slots-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             seen-slots-${{ github.ref_name }}-
 
@@ -70,9 +73,13 @@ jobs:
           SEND_TEST_EMAIL: ${{ inputs.test_email }}
         run: python tracker.py --loop
 
+      - name: Ensure cache directory exists
+        if: always()
+        run: mkdir -p .cache
+
       - name: Save alert state
         if: always()
         uses: actions/cache/save@v4
         with:
           path: .cache
-          key: seen-slots-${{ github.ref_name }}-${{ github.run_id }}
+          key: seen-slots-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}

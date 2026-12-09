@@ -7,7 +7,6 @@ talks to the JSON API the page itself uses:
 
     GET  Terminvereinbarung?locale=de          -> bootstrap page containing applID
     POST Terminvereinbarung?locale=de          -> sets the FNS-CSRF cookie
-    GET  api/init?applID=...
     GET  api/schlagworte/9?applID=...          -> topics ("ID Austria - Registrierung" = tagId 6)
     GET  api/stellen/9/{tagId}?applID=...      -> police stations offering that topic
     POST api/termine?applID=...                -> available slots for one station
@@ -20,9 +19,10 @@ Usage:
     python tracker.py --loop     # keep scanning until POLL_DURATION_SECONDS is up
     DISTRICTS=20,19,11 python tracker.py
 
-Exit codes: 0 when every scan completed (slots found or not), 1 on any technical
-failure, so that a broken scraper turns the GitHub Actions run red instead of
-looking green forever.
+Exit codes: 0 when the final scan covered every requested station (slots found or
+not), 1 when no scan succeeded at all or the run ended on an incomplete/failed
+scan, so a broken scraper turns the GitHub Actions run red instead of looking
+green forever.
 """
 
 from __future__ import annotations
@@ -42,6 +42,18 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+
+def _env_int(name: str, default: int) -> int:
+    """Read an integer env var, failing clearly instead of with a traceback."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"[!] {name}={raw!r} is not an integer") from None
+
+
 BASE_URL = (
     os.environ.get("BASE_URL")
     or "https://citizen.bmi.gv.at/at.gv.bmi.fnsetvweb-p/etv/public/sva"
@@ -52,12 +64,12 @@ ENTRY_URL = f"{BASE_URL}/Terminvereinbarung?locale=de"
 BUNDESLAND_WIEN = 9
 TOPIC = "ID Austria - Registrierung"
 
-MAX_DAYS_AHEAD = int(os.environ.get("MAX_DAYS_AHEAD") or "30")
-REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT") or "25")
+MAX_DAYS_AHEAD = _env_int("MAX_DAYS_AHEAD", 30)
+REQUEST_TIMEOUT = _env_int("REQUEST_TIMEOUT", 25)
 
 # Polling loop (only active with --loop, i.e. in CI).
-POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS") or "300")
-POLL_DURATION_SECONDS = int(os.environ.get("POLL_DURATION_SECONDS") or "3300")
+POLL_INTERVAL_SECONDS = _env_int("POLL_INTERVAL_SECONDS", 300)
+POLL_DURATION_SECONDS = _env_int("POLL_DURATION_SECONDS", 3300)
 
 STATE_FILE = os.environ.get("STATE_FILE") or ".cache/seen_slots.json"
 
@@ -175,7 +187,10 @@ def open_session() -> tuple[requests.Session, str]:
 
     bootstrap = session.get(ENTRY_URL, timeout=REQUEST_TIMEOUT)
     bootstrap.raise_for_status()
-    match = re.search(r'name="applID"\s+value="([^"]+)"', bootstrap.text)
+    # Attribute order is not something the portal promises, so accept either.
+    match = re.search(r'name="applID"[^>]*?value="([^"]+)"', bootstrap.text) or re.search(
+        r'value="([^"]+)"[^>]*?name="applID"', bootstrap.text
+    )
     if not match:
         raise TrackerError(
             "Portal bootstrap changed: no applID on the entry page "
@@ -252,12 +267,20 @@ def find_topic_id(session: requests.Session, appl_id: str) -> int:
         raise TrackerError(f"Unexpected response for topics: {str(topics)[:200]}")
 
     for topic in topics:
-        if (topic.get("tag") or "").strip().lower() == TOPIC.lower():
+        if not isinstance(topic, dict):
+            continue
+        if str(topic.get("tag") or "").strip().lower() != TOPIC.lower():
+            continue
+        try:
             return int(topic["tagId"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise TrackerError(
+                f'Topic "{TOPIC}" has an unusable tagId: {str(topic)[:200]}'
+            ) from exc
 
     raise TrackerError(
         f'Topic "{TOPIC}" is not offered in Wien; available: '
-        + ", ".join(str(t.get("tag")) for t in topics[:5])
+        + ", ".join(str(t.get("tag")) for t in topics[:5] if isinstance(t, dict))
         + " ..."
     )
 
@@ -267,13 +290,25 @@ def find_stations(session: requests.Session, appl_id: str, topic_id: int) -> lis
         session, appl_id, "GET", f"api/stellen/{BUNDESLAND_WIEN}/{topic_id}"
     )
     stations = data.get("stellen") if isinstance(data, dict) else None
-    if not stations:
-        raise TrackerError("Portal returned no police stations for the topic")
+    if not isinstance(stations, list) or not stations:
+        raise TrackerError(
+            f"Portal returned no police stations for the topic: {str(data)[:200]}"
+        )
 
-    return [
-        {"id": int(station["id"]), "name": short_station_name(station.get("name", ""))}
-        for station in stations
-    ]
+    parsed: list[dict] = []
+    for station in stations:
+        try:
+            parsed.append(
+                {
+                    "id": int(station["id"]),
+                    "name": short_station_name(station.get("name") or ""),
+                }
+            )
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise TrackerError(
+                f"Unexpected station entry from the portal: {str(station)[:200]}"
+            ) from exc
+    return parsed
 
 
 def select_stations(stations: list[dict], districts: set[int]) -> list[dict]:
@@ -284,9 +319,17 @@ def select_stations(stations: list[dict], districts: set[int]) -> list[dict]:
     available = {station["name"] for station in stations}
     selected = [station for station in stations if station["name"] in wanted]
 
+    # A renamed or withdrawn station would otherwise silently shrink the scan to
+    # a subset while the run stayed green. The user asked for these districts, so
+    # refuse rather than scan a quieter set than requested.
     missing = sorted(wanted - available)
     if missing:
-        log(f"[!] Portal does not list a station for: {', '.join(missing)}")
+        raise TrackerError(
+            "The portal no longer lists a station for the requested district(s): "
+            f"{', '.join(missing)}. Scanning only "
+            f"{', '.join(sorted(available & wanted)) or 'nothing'} would silently "
+            "reduce coverage."
+        )
     if not selected:
         raise TrackerError(
             "None of the requested districts are offered by the portal "
@@ -300,9 +343,15 @@ def fetch_slots(
 ) -> list[datetime]:
     """Return the earliest page of published slots for one station.
 
-    The API returns 10 entries per page, sorted ascending, so page 0 always
-    holds the next available appointments. Anything not on page 0 is later and
-    therefore irrelevant for a short-notice window.
+    Two assumptions are load-bearing and verified live, but not documented by
+    BMI: ``api/termine`` answers with a JSON list of ``{"termin": "<ISO-8601>"}``
+    entries, and page 0 is sorted ascending, so it holds the next appointments.
+    ``anzahl`` is the number of persons, not the page size (the portal returns
+    10 entries regardless).
+
+    Both assumptions are checked here and raise on violation. A silently empty
+    or reordered page is indistinguishable from "no cancellations", which is the
+    one failure mode this tracker must never hide.
     """
     payload = {
         "bundesland": BUNDESLAND_WIEN,
@@ -312,31 +361,39 @@ def fetch_slots(
         "pagination": 0,
     }
     data = call_api(session, appl_id, "POST", "api/termine", payload)
-    if not isinstance(data, list):
+    if data is None:
         return []
+    if not isinstance(data, list):
+        raise TrackerError(
+            f"POST api/termine answered with {type(data).__name__}, expected a "
+            f"JSON list: {str(data)[:200]}"
+        )
 
     slots: list[datetime] = []
     for entry in data:
-        raw = (entry or {}).get("termin")
+        raw = entry.get("termin") if isinstance(entry, dict) else None
         if not raw:
-            continue
+            raise TrackerError(
+                "POST api/termine returned an entry without a usable 'termin': "
+                f"{str(entry)[:200]}"
+            )
         try:
-            slot = datetime.fromisoformat(raw)
-        except ValueError:
-            log(f"[-] Unparsable slot timestamp: {raw!r}")
-            continue
+            slot = datetime.fromisoformat(str(raw))
+        except ValueError as exc:
+            raise TrackerError(
+                f"Unparsable slot timestamp {raw!r} in the api/termine response"
+            ) from exc
         if slot.tzinfo is None:
             slot = slot.replace(tzinfo=TIMEZONE)
         slots.append(slot)
 
-    if any(later < earlier for earlier, later in zip(slots, slots[1:])):
-        # Page 0 is documented nowhere and empirically sorted ascending. If that
-        # ever changes, the 10 entries here are no longer the earliest ones and a
-        # short-notice slot could be missed.
-        log(
-            f"[!] Station {station_id}: slot timestamps are not ascending; "
-            "\"earliest page\" assumption may no longer hold."
-        )
+    for earlier, later in zip(slots, slots[1:]):
+        if later < earlier:
+            raise TrackerError(
+                f"Station {station_id}: slot timestamps are not ascending "
+                f"({earlier.isoformat()} then {later.isoformat()}), so page 0 no "
+                "longer holds the earliest appointments"
+            )
     return slots
 
 
@@ -409,7 +466,7 @@ def scan(districts: set[int]) -> dict:
 
     overall = min(earliest.values()) if earliest else None
     if overall:
-        log(f"[*] Earliest slot in scope: {overall:%Y-%m-%d %H:%M}")
+        log(f"[*] Earliest published slot (any date): {overall:%Y-%m-%d %H:%M}")
 
     return {
         "matches": matches,
@@ -444,16 +501,21 @@ def save_seen(keys: set[str]) -> None:
     if directory:
         os.makedirs(directory, exist_ok=True)
     tmp = f"{STATE_FILE}.tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(
-            {
-                "updated": datetime.now(TIMEZONE).isoformat(timespec="seconds"),
-                "seen": sorted(keys),
-            },
-            handle,
-            indent=2,
-        )
-    os.replace(tmp, STATE_FILE)
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "updated": datetime.now(TIMEZONE).isoformat(timespec="seconds"),
+                    "seen": sorted(keys),
+                },
+                handle,
+                indent=2,
+            )
+        os.replace(tmp, STATE_FILE)
+    except OSError as exc:
+        # An unwritable cache directory must fail the run, not escape main() as
+        # a traceback that hides how much of the hour actually ran.
+        raise TrackerError(f"Could not write state file {STATE_FILE}: {exc}") from exc
 
 
 def send_email(subject: str, body: str) -> None:
@@ -468,9 +530,14 @@ def send_email(subject: str, body: str) -> None:
     message["Subject"] = subject
     message.attach(MIMEText(body, "plain", "utf-8"))
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=REQUEST_TIMEOUT) as server:
-        server.login(EMAIL_USER, EMAIL_PASS)
-        server.send_message(message)
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=REQUEST_TIMEOUT) as server:
+            server.login(EMAIL_USER, EMAIL_PASS)
+            server.send_message(message)
+    except (smtplib.SMTPException, OSError) as exc:
+        # Raw smtplib/socket errors would escape main()'s TrackerError handling
+        # and kill the rest of the 55-minute run.
+        raise TrackerError(f"SMTP send failed: {exc}") from exc
 
 
 def build_alert(
@@ -491,12 +558,14 @@ def build_alert(
 
     lines.append(f"Book here: {ENTRY_URL}")
 
-    overall = min(result["earliest"].values()) if result["earliest"] else None
-    if overall:
+    # `result["earliest"]` is the earliest *published* slot, which can be months
+    # outside the window this mail is about. Use the earliest slot inside it.
+    in_window = [slot for slots in result["matches"].values() for slot in slots]
+    if in_window:
         lines.append("")
         lines.append(
-            "Earliest slot in scope right now: "
-            f"{overall:%d.%m.%Y %H:%M}."
+            "Earliest slot inside the window right now: "
+            f"{min(in_window):%d.%m.%Y %H:%M}."
         )
     if repeats:
         lines.append(
@@ -522,9 +591,9 @@ def build_test_email(result: dict) -> tuple[str, str]:
         f"Slot window: the next {MAX_DAYS_AHEAD} days",
         f"Stations with availability: {len(result['earliest'])}",
         (
-            f"Earliest slot in scope: {overall:%d.%m.%Y %H:%M}"
+            f"Earliest published slot (any date): {overall:%d.%m.%Y %H:%M}"
             if overall
-            else "Earliest slot in scope: none published"
+            else "Earliest published slot (any date): none"
         ),
     ]
     return "ID Austria Tracker - test notification", "\n".join(lines)
@@ -543,11 +612,18 @@ def handle_result(result: dict, seen: set[str]) -> set[str]:
         for slot in slots
     }
 
+    # A slot on a station that failed this scan was not observed, not withdrawn.
+    # Keeping its key prevents a duplicate alert when the station recovers; it is
+    # pruned as soon as that station is scanned successfully and omits the slot.
+    failed_stations = set(result.get("failed") or ())
+    unobserved = {key for key in seen if key.split("|", 1)[0] in failed_stations}
+    kept = current | unobserved
+
     new = current - seen
     if not new:
         if current:
             log(f"[+] {len(current)} matching slot(s) already alerted; nothing new.")
-        return current
+        return kept
 
     new_matches = {
         station: [slot for slot in slots if slot_key(station, slot) in new]
@@ -558,7 +634,7 @@ def handle_result(result: dict, seen: set[str]) -> set[str]:
     subject, body = build_alert(result, new_matches, repeats=len(current) - len(new))
     send_email(subject, body)
     log(f"[+] Alert sent for {len(new)} new slot(s).")
-    return current
+    return kept
 
 
 def scan_with_retry(districts: set[int], max_attempts: int = 2) -> dict:
@@ -590,6 +666,11 @@ def log_load(station_count: int) -> None:
             "[!] That is a lot of load for a public portal. Set DISTRICTS to the "
             "districts you would actually travel to."
         )
+    if 0 < POLL_INTERVAL_SECONDS < 60:
+        log(
+            "[!] POLL_INTERVAL_SECONDS below 60s is unusually aggressive for a "
+            "public portal; the default is 300."
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -619,9 +700,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     seen = load_seen()
-    successful = 0
+    complete = 0
+    incomplete = 0
     failed = 0
+    last_scan_complete: bool | None = None
     deadline = time.monotonic() + POLL_DURATION_SECONDS if loop else None
+    interval = max(1, POLL_INTERVAL_SECONDS)
     iteration = 0
 
     while True:
@@ -632,35 +716,49 @@ def main(argv: list[str] | None = None) -> int:
                 log_load(result["stations"])
             seen = handle_result(result, seen)
             save_seen(seen)
-            successful += 1
+            if result.get("failed"):
+                incomplete += 1
+                last_scan_complete = False
+            else:
+                complete += 1
+                last_scan_complete = True
         except TrackerError as exc:
             log(f"[!] {exc}")
             failed += 1
+            last_scan_complete = False
 
         if deadline is None:
             break
 
         remaining = deadline - time.monotonic()
-        if remaining <= POLL_INTERVAL_SECONDS:
+        if remaining <= interval:
             log("[*] Run window elapsed, finishing.")
             break
 
-        log(f"[*] Next scan in {POLL_INTERVAL_SECONDS}s ({int(remaining)}s left).")
+        log(f"[*] Next scan in {interval}s ({int(remaining)}s left).")
         try:
-            time.sleep(POLL_INTERVAL_SECONDS)
+            time.sleep(interval)
         except KeyboardInterrupt:
             log("[*] Interrupted, finishing.")
             break
 
-    if successful == 0:
-        log("[!] No scan completed successfully; failing the run.")
+    total = complete + incomplete + failed
+    if complete == 0 and incomplete == 0:
+        log(f"[!] No scan completed ({failed} attempt(s) failed); failing the run.")
         return 1
-    if failed:
-        # A single transient blip should not turn an otherwise covered run red,
-        # but it must stay visible in the log.
+    if last_scan_complete is False:
+        # The final scan is what the current state of the world is based on, so a
+        # coverage gap there is not allowed to look like a clean, green run.
         log(
-            f"[!] {failed} of {successful + failed} scan(s) failed; "
-            f"{successful} succeeded, continuing."
+            "[!] The final scan did not cover every requested station "
+            f"({complete} complete, {incomplete} incomplete, {failed} failed of "
+            f"{total}); failing the run so the gap stays visible."
+        )
+        return 1
+    if incomplete or failed:
+        log(
+            f"[*] {incomplete} incomplete and {failed} failed scan(s) earlier, "
+            "but the final scan was complete."
         )
     return 0
 
