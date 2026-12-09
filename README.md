@@ -106,7 +106,7 @@ Local runs never touch your machine in the background — `tracker.py` only runs
 python -m unittest discover -s tests -v
 ```
 
-The suite is fully offline — no portal requests, no SMTP — and runs in CI before every scan, plus on every push and pull request via `.github/workflows/tests.yml` (Python 3.11 and 3.12). It covers district/postcode parsing, slot parsing and ordering, payload-shape drift, the dedupe state machine, session-expiry handling, SMTP failures, and the exit-code rules.
+The suite is fully offline — no portal requests, no SMTP — and runs in CI before every scan, plus on every pull request and every push to the default branch via `.github/workflows/tests.yml` (Python 3.11 and 3.12). It covers district/postcode parsing, slot parsing and ordering, payload-shape drift, the dedupe state machine, session-expiry handling, SMTP failures, and the exit-code rules.
 
 ## Scheduling caveat
 
